@@ -452,10 +452,20 @@ class Bot:
             singer_query = len(query.split()) <= 3 and not re.search(r"\b(official|lyrics|كلمات|مهرجان|اغنية|أغنية|song)\b", query, re.I)
             count = 10 if singer_query else 5
             needed = (page + 1) * count
-            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True,
-                                   "socket_timeout": 30, "impersonate": IMP}) as ydl:
-                info = ydl.extract_info(f"ytsearch{needed + 1}:" + query, download=False)
-            entries = [e for e in (info.get("entries") or []) if e]
+            entries = []
+            for prefix in ("ytsearch", "scsearch"):
+                try:
+                    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True,
+                                           "socket_timeout": 30, "impersonate": IMP}) as ydl:
+                        info = ydl.extract_info(f"{prefix}{needed + 1}:" + query, download=False)
+                    entries = [e for e in (info.get("entries") or []) if e]
+                except Exception as ex:
+                    log.info("search %s failed: %s", prefix, type(ex).__name__)
+                    entries = []
+                if entries:
+                    break
+            if not entries:
+                raise RuntimeError("no results")
             selected = entries[page * count:needed]
             if not selected:
                 if searching_id:
@@ -478,7 +488,7 @@ class Bot:
                 views_text = f"{views:,}" if isinstance(views, int) else "-"
                 lines.append(f"{len(lines)+1}. {title}\n   {uploader} • {duration} • {views_text} مشاهدة")
                 rows.append([{"text": f"🎵 {title[:52]}", "callback_data": f"/dl_{vid}"}])
-                PENDING[vid] = (entry.get("webpage_url") or f"https://www.youtube.com/watch?v={vid}", [{"title": title, "uploader": uploader, "duration": duration, "views": views_text, "thumbnail": entry.get("thumbnail")}])
+                PENDING[vid] = (entry.get("webpage_url") or entry.get("url") or f"https://www.youtube.com/watch?v={vid}", [{"title": title, "uploader": uploader, "duration": duration, "views": views_text, "thumbnail": entry.get("thumbnail")}])
             if page > 0:
                 rows.append([{"text": "« السابق", "callback_data": f"n|{page-1}|{key}"}])
             if len(entries) > needed:
