@@ -1,0 +1,708 @@
+"""بوت تليجرام لتحميل الفيديوهات (يوتيوب / تيك توك / فيسبوك / انستجرام / تويتر) من الرابط.
+التوكن بيتقرا من متغير بيئة TELEGRAM_BOT_TOKEN أو من ملف .env (مش مكتوب في الكود)."""
+import os
+import subprocess, re, sys, time, json, uuid, shutil, tempfile, logging, threading
+import requests
+import yt_dlp
+
+LIMIT = 49 * 1024 * 1024  # حد تليجرام للبوتات 50MB، سيبنا هامش
+URL_RE = re.compile(r"https?://[^\s]+")
+ALLOWED = ("youtube.com", "youtu.be", "tiktok.com", "facebook.com", "fb.watch",
+           "fb.com", "instagram.com", "twitter.com", "x.com", "snapchat.com",
+           "pinterest.com", "pin.it", "soundcloud.com")
+log = logging.getLogger("bot")
+
+
+def load_token():
+    tok = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not tok and os.path.exists(".env"):
+        for line in open(".env", encoding="utf-8"):
+            if line.startswith("TELEGRAM_BOT_TOKEN="):
+                tok = line.split("=", 1)[1].strip().strip('"\'')
+    return tok
+
+
+def load_channels():
+    """القنوات الإجبارية: من ملف channels.txt (سطر لكل قناة، مثال @mychannel) أو متغير REQUIRED_CHANNELS."""
+    raw = []
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "channels.txt")
+    if os.path.exists(p):
+        raw += open(p, encoding="utf-8").read().splitlines()
+    raw += (os.environ.get("REQUIRED_CHANNELS") or "").replace(",", "\n").splitlines()
+    out = []
+    for c in raw:
+        c = c.strip()
+        if not c or c.startswith("#"):
+            continue
+        c = c.replace("https://t.me/", "").replace("http://t.me/", "").lstrip("@").strip("/")
+        out.append("@" + c)
+    return out
+
+
+def allowed(url):
+    host = re.sub(r"^https?://([^/]+).*", r"\1", url).lower()
+    return any(host == d or host.endswith("." + d) for d in ALLOWED)
+
+
+HEIGHTS = [144, 240, 360, 480, 720, 1080]
+PENDING_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pending.json")
+try:
+    with open(PENDING_FILE) as _f:
+        PENDING = json.load(_f)
+except Exception:
+    PENDING = {}  # key -> (url, options) (callback_data محدود بـ 64 حرف)
+MUSIC_PENDING = {}  # key -> short YouTube result list
+
+
+SEEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen.json")
+try:
+    with open(SEEN_FILE) as _f:
+        SEEN = set(json.load(_f))
+except Exception:
+    SEEN = set()
+
+
+NOTI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "noti.json")
+try:
+    with open(NOTI_FILE) as _f:
+        NOTI = set(json.load(_f))
+except Exception:
+    NOTI = set(SEEN) - {7931299387}
+
+
+def save_noti():
+    try:
+        with open(NOTI_FILE, "w") as f:
+            json.dump(sorted(NOTI), f)
+    except Exception:
+        pass
+
+
+def save_seen():
+    try:
+        with open(SEEN_FILE, "w") as f:
+            json.dump(sorted(SEEN), f)
+    except Exception:
+        pass
+
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(BASE, "state.json")
+try:
+    with open(STATE_FILE) as _f:
+        STATE = json.load(_f)
+except Exception:
+    STATE = {}
+STATE.setdefault("on", True)
+STATE.setdefault("banned", [])
+STATE.setdefault("notify", True)
+ADMIN_WAIT = {}
+DL_SEM = threading.Semaphore(2)
+
+
+def save_state():
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump(STATE, f)
+    except Exception:
+        pass
+
+
+def load_admins():
+    ids = set()
+    raw = os.environ.get("ADMIN_IDS") or ""
+    try:
+        with open(os.path.join(BASE, "admin.txt")) as f:
+            raw += "\n" + f.read()
+    except Exception:
+        pass
+    for p in re.split(r"[\s,]+", raw):
+        if p.strip().isdigit():
+            ids.add(int(p))
+    return ids
+
+
+def is_admin(uid):
+    return bool(uid) and uid in load_admins()
+
+
+def save_pending():
+    try:
+        with open(PENDING_FILE, "w") as f:
+            json.dump(PENDING, f)
+    except Exception:
+        pass
+
+
+def fmt_for(h):
+    return f"bv*[height<={h}]+ba/b[height<={h}]/b" if h else "b"
+
+
+def mb(n):
+    return f"{n / 1048576:.0f}MB"
+
+
+try:
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+    IMP = ImpersonateTarget("chrome")
+except Exception:
+    IMP = None
+
+
+RATE = {144: "90k", 240: "180k", 360: "300k", 480: "450k", 720: "800k"}
+
+
+def probe(url):
+    """بيرجّع (العنوان, [خيارات الفيديو], حجم الصوت). كل خيار: dict(q,label,fid,size)."""
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True,
+                           "socket_timeout": 30, "impersonate": IMP}) as ydl:
+        info = ydl.extract_info(url, download=False)
+    dur = info.get("duration") or 0
+    fmts = info.get("formats") or []
+
+    def size(f):
+        sz = f.get("filesize") or f.get("filesize_approx")
+        if not sz and f.get("tbr") and dur:
+            sz = f["tbr"] * 125 * dur
+        return sz
+
+    audio = [size(f) for f in fmts if f.get("vcodec") in (None, "none") and f.get("acodec") not in (None, "none")]
+    asz = max([a for a in audio if a] or [0]) or None
+    best = {}  # الجودة -> أحسن فورمات
+    for f in fmts:
+        if f.get("vcodec") == "none" or not f.get("format_id"):
+            continue
+        w, hh = f.get("width"), f.get("height")
+        if w and hh:
+            q = min(w, hh)  # الفيديو الطولي (تيك توك) ارتفاعه أكبر من جودته
+            label = f"{q}p"
+        elif hh:
+            q = hh
+            label = f"{q}p"
+        else:
+            fid = str(f["format_id"]).lower()
+            if "hd" in fid:
+                q, label = 100000, "جودة عالية HD"
+            elif "sd" in fid:
+                q, label = 50000, "جودة عادية SD"
+            else:
+                q, label = 75000, "فيديو"
+        key = (q, label)
+        cur = best.get(key)
+        # Prefer Telegram-friendly AVC and an already muxed MP4 when possible.
+        score = (f.get("vcodec", "").startswith("avc"),
+                 f.get("acodec") not in (None, "none") and f.get("ext") == "mp4",
+                 f.get("tbr") or 0)
+        if cur is None or score > cur[0]:
+            best[key] = (score, f)
+    if any(k[0] < 50000 for k in best):
+        best = {k: v for k, v in best.items() if k[0] != 75000}  # فورمات من غير أبعاد مكرر
+    opts = []
+    for (q, label), (_, f) in sorted(best.items()):
+        v = size(f)
+        has_audio = f.get("acodec") not in (None, "none")
+        total = (v + (0 if has_audio else (asz or 0))) if v else None
+        opts.append({"q": q, "label": label, "fid": f["format_id"], "audio": has_audio, "size": total, "scale": None})
+    real = [o for o in opts if o["q"] < 50000]
+    if real:  # جودات أقل بتتعمل بالتحويل من أقرب جودة أصلية أعلى منها
+        top = max(o["q"] for o in real)
+        have = {o["q"] for o in real}
+        for t in (144, 240, 360, 480, 720):
+            if t < top and t not in have:
+                base = min((o for o in real if o["q"] > t), key=lambda o: o["q"])
+                est = None  # حجم المحوَّل مش معروف قبل التحويل
+                opts.append({"q": t, "label": f"{t}p", "fid": base["fid"], "audio": base["audio"],
+                             "size": est, "scale": t})
+    opts.sort(key=lambda o: o["q"])
+    fit = [o for o in opts if not (o["size"] and o["size"] > LIMIT)]
+    opts = fit or opts[:1]
+    return (info.get("title") or "")[:200], opts, asz
+
+
+def download(url, outdir, kind, opt=None):
+    with DL_SEM:
+        return _download(url, outdir, kind, opt)
+
+
+def _download(url, outdir, kind, opt=None):
+    """kind = 'v' فيديو بارتفاع h، أو 'a' صوت. بيرجّع مسار الملف."""
+    opts = {"outtmpl": os.path.join(outdir, "%(id)s.%(ext)s"), "noplaylist": True, "quiet": True,
+            "no_warnings": True, "max_filesize": LIMIT * 4, "socket_timeout": 30, "retries": 3, "impersonate": IMP, "concurrent_fragment_downloads": 4}
+    if kind in ("a", "o"):
+        if kind == "a" and shutil.which("ffmpeg"):
+            opts["format"] = "bestaudio/best"
+            opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "128"}]
+        else:
+            opts["format"] = "bestaudio[ext=m4a]/bestaudio"
+    else:
+        opts["format"] = (opt["fid"] if opt["audio"] else f'{opt["fid"]}+bestaudio/{opt["fid"]}') if opt else "b"
+        opts["merge_output_format"] = "mp4"
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.extract_info(url, download=True)
+    except Exception as e:
+        log.warning("download failed %s: %s", url, str(e)[:400])
+        raise RuntimeError("مقدرتش أحمّل (الرابط خاص أو محذوف أو الموقع غيّر حاجة).")
+    files = [os.path.join(outdir, f) for f in os.listdir(outdir)]
+    if not files:
+        raise RuntimeError("مقدرتش أحمّل الملف.")
+    path = max(files, key=os.path.getsize)
+    if kind == "o":
+        if not shutil.which("ffmpeg"):
+            raise RuntimeError("تحويل البصمة الصوتية مش متاح دلوقتي.")
+        out = os.path.join(outdir, "voice.ogg")
+        r = subprocess.run(["ffmpeg", "-y", "-i", path, "-vn", "-c:a", "libopus", "-b:a", "48k", "-vbr", "on", out],
+                           capture_output=True, timeout=300)
+        if r.returncode != 0 or not os.path.exists(out):
+            raise RuntimeError("مقدرتش أجهز البصمة الصوتية.")
+        os.remove(path)
+        path = out
+    if kind == "v" and opt and opt.get("scale"):
+        t = opt["scale"]
+        out = os.path.join(outdir, f"out_{t}.mp4")
+        vf = f"scale='if(gt(iw,ih),-2,{t})':'if(gt(iw,ih),{t},-2)'"
+        r = subprocess.run(["ffmpeg", "-y", "-i", path, "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast",
+                            "-crf", "30", "-maxrate", RATE.get(t, "800k"), "-bufsize", "1600k", "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", out],
+                           capture_output=True, timeout=600)
+        if r.returncode != 0 or not os.path.exists(out):
+            raise RuntimeError("مقدرتش أحول الفيديو للجودة دي، جرب جودة تانية.")
+        os.remove(path)
+        path = out
+    if os.path.getsize(path) > LIMIT:
+        raise RuntimeError("الفيديو كبير شوية، جرب جودة أقل 🙏")
+    return path
+
+
+class Bot:
+    def __init__(self, token):
+        self.api = f"https://api.telegram.org/bot{token}/"
+        self.s = requests.Session()
+
+    def call(self, method, **kw):
+        r = self.s.post(self.api + method, timeout=kw.pop("_t", 60), **kw)
+        return r.json()
+
+    def say(self, chat, text, markup=None):
+        d = {"chat_id": chat, "text": text}
+        if markup:
+            d["reply_markup"] = json.dumps(markup)
+        return self.call("sendMessage", data=d)
+
+    def kill_msg(self, chat, mid):
+        """بيمسح رسالة؛ لو فشل بيشيل الأزرار منها. وبيسجل رد تليجرام."""
+        r = self.call("deleteMessage", data={"chat_id": chat, "message_id": mid})
+        log.info("deleteMessage %s -> %s", mid, r)
+        if not r.get("ok"):
+            r2 = self.call("editMessageReplyMarkup", data={"chat_id": chat, "message_id": mid,
+                                                            "reply_markup": json.dumps({"inline_keyboard": []})})
+            log.info("editMessageReplyMarkup %s -> %s", mid, r2)
+
+    def missing_channels(self, user_id):
+        """بيرجّع القنوات اللي المستخدم مش مشترك فيها. لو مقدرناش نتحقق من قناة (البوت مش أدمن) بنعدّيها ونسجل."""
+        miss = []
+        for ch in load_channels():
+            try:
+                r = self.call("getChatMember", data={"chat_id": ch, "user_id": user_id})
+            except Exception as e:
+                log.warning("getChatMember %s failed: %s", ch, e)
+                continue
+            if not r.get("ok"):
+                log.warning("getChatMember %s -> %s", ch, r)
+                continue
+            m = r["result"]
+            if m.get("status") in ("creator", "administrator", "member") or (m.get("status") == "restricted" and m.get("is_member")):
+                continue
+            miss.append(ch)
+        return miss
+
+    def gate(self, chat, user_id):
+        """True لو المستخدم لازم يشترك الأول (وبيبعتله رسالة الاشتراك)."""
+        miss = self.missing_channels(user_id)
+        if not miss:
+            return False
+        rows = [[{"text": ("📢 اشترك في القناة" if len(miss) == 1 else f"📢 اشترك في القناة {i}"), "url": f"https://t.me/{c[1:]}"}] for i, c in enumerate(miss, 1)]
+        rows.append([{"text": "✅ تحققت", "callback_data": "chk|0|x"}])
+        word = "القناة" if len(miss) == 1 else "القنوات"
+        self.say(chat, f"تعذر الاستخدام، يرجى الاشتراك في {word} أولاً",
+                 {"inline_keyboard": rows})
+        return True
+
+    def notify_admins(self, user):
+        if not STATE.get("notify", True) or not user:
+            return
+        name = " ".join(x for x in [user.get("first_name"), user.get("last_name")] if x) or "-"
+        un = ("@" + user["username"]) if user.get("username") else "مفيش"
+        text = f"👤 مستخدم جديد دخل البوت\nالاسم: {name}\nاليوزر: {un}\nالرقم: {user.get('id')}\nإجمالي المستخدمين: {len(NOTI)}"
+        for a in load_admins():
+            try:
+                r = self.say(a, text)
+                log.info("notify admin -> ok=%s %s", r.get("ok"), r.get("description", ""))
+            except Exception as e:
+                log.warning("notify admin failed: %s", type(e).__name__)
+
+    def welcome(self, chat, uid, user=None):
+        """ترحيب مختصر وقائمة المنصات المدعومة."""
+        name = ((user or {}).get("first_name") or "صاحبي").strip()[:40]
+        text = (f"أهلاً {name} 👋\n\nيمكنك التحميل من المنصات التالية:\n"
+                "▶️ يوتيوب\n📸 انستغرام\n🎵 تيك توك\n📌 بنترست\n🎧 ساوندكلاود\n"
+                "📘 فيسبوك\n🐦 تويتر/X\n👻 سناب شات\n\nارسل رابط أو اسم للبحث والتنزيل.")
+        if uid and uid not in SEEN:
+            SEEN.add(uid)
+            save_seen()
+        return self.say(chat, text)
+
+    def panel(self, chat):
+        on = STATE["on"]
+        rows = [
+            [{"text": ("🟢 البوت شغال - اضغط للإيقاف" if on else "🔴 البوت واقف - اضغط للتشغيل"), "callback_data": "adm|toggle|x"}],
+            [{"text": "🚫 حظر مستخدم", "callback_data": "adm|ban|x"}, {"text": "✅ فك حظر", "callback_data": "adm|unban|x"}],
+            [{"text": "📋 المحظورين", "callback_data": "adm|list|x"}, {"text": "📊 الإحصائيات", "callback_data": "adm|stats|x"}],
+            [{"text": ("🔔 إشعار المستخدمين الجدد: شغال" if STATE.get("notify", True) else "🔕 إشعار المستخدمين الجدد: مقفول"), "callback_data": "adm|notify|x"}],
+        ]
+        self.say(chat, "لوحة التحكم ⚙️\nالبوت دلوقتي: " + ("شغال 🟢" if on else "واقف للصيانة 🔴"), {"inline_keyboard": rows})
+
+    def set_ban(self, chat, target, ban):
+        if ban and target not in STATE["banned"]:
+            STATE["banned"].append(target)
+        if not ban and target in STATE["banned"]:
+            STATE["banned"].remove(target)
+        save_state()
+        self.say(chat, (f"اتحظر المستخدم {target} 🚫" if ban else f"اتفك الحظر عن {target} ✅"))
+
+    def admin_text(self, chat, uid, text):
+        """بيرجع True لو الرسالة كانت أمر أدمن واتعاملت."""
+        t = text.strip()
+        if t.startswith("/admin"):
+            ADMIN_WAIT.pop(uid, None)
+            self.panel(chat)
+            return True
+        m = re.match(r"/(ban|unban)\s+(\d+)", t)
+        if m:
+            self.set_ban(chat, int(m.group(2)), m.group(1) == "ban")
+            return True
+        if uid in ADMIN_WAIT and t.isdigit():
+            self.set_ban(chat, int(t), ADMIN_WAIT.pop(uid) == "ban")
+            return True
+        return False
+
+    def admin_cb(self, cb):
+        chat = cb["message"]["chat"]["id"]
+        uid = (cb.get("from") or {}).get("id")
+        op = cb["data"].split("|")[1]
+        self.call("answerCallbackQuery", data={"callback_query_id": cb["id"]})
+        if not is_admin(uid):
+            return
+        if op == "toggle":
+            STATE["on"] = not STATE["on"]
+            save_state()
+            self.call("editMessageReplyMarkup", data={"chat_id": chat, "message_id": cb["message"]["message_id"], "reply_markup": json.dumps({"inline_keyboard": []})})
+            self.panel(chat)
+        elif op == "notify":
+            STATE["notify"] = not STATE.get("notify", True)
+            save_state()
+            self.call("editMessageReplyMarkup", data={"chat_id": chat, "message_id": cb["message"]["message_id"], "reply_markup": json.dumps({"inline_keyboard": []})})
+            self.panel(chat)
+        elif op in ("ban", "unban"):
+            ADMIN_WAIT[uid] = op
+            self.say(chat, "ارسل رقم المستخدم (الآيدي) " + ("اللي عايز تحظره" if op == "ban" else "اللي عايز تفك حظره"))
+        elif op == "list":
+            b = STATE["banned"]
+            self.say(chat, "المحظورين:\n" + "\n".join(str(x) for x in b) if b else "مفيش حد محظور 👌")
+        elif op == "stats":
+            self.say(chat, f"📊 عدد المستخدمين: {len(SEEN)}\nالمحظورين: {len(STATE['banned'])}\nالبوت: " + ("شغال 🟢" if STATE["on"] else "واقف 🔴"))
+
+    def blocked(self, chat, uid):
+        """True لو المستخدم محظور أو البوت واقف (الأدمن مستثنى)."""
+        if is_admin(uid):
+            return False
+        if uid in STATE["banned"]:
+            self.say(chat, "تم حظرك من استخدام البوت 🚫")
+            return True
+        if not STATE["on"]:
+            self.say(chat, "البوت واقف دلوقتي للصيانة 🛠️\nهنرجعلك قريب.")
+            return True
+        return False
+
+    def search_music(self, chat, query, page=0, key=None):
+        query = query.strip()[:180]
+        searching = self.say(chat, "جاري البحث... ⏳")
+        searching_id = ((searching or {}).get("result") or {}).get("message_id")
+        try:
+            singer_query = len(query.split()) <= 3 and not re.search(r"\b(official|lyrics|كلمات|مهرجان|اغنية|أغنية|song)\b", query, re.I)
+            count = 10 if singer_query else 5
+            needed = (page + 1) * count
+            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True,
+                                   "socket_timeout": 30, "impersonate": IMP}) as ydl:
+                info = ydl.extract_info(f"ytsearch{needed + 1}:" + query, download=False)
+            entries = [e for e in (info.get("entries") or []) if e]
+            selected = entries[page * count:needed]
+            if not selected:
+                if searching_id:
+                    self.call("deleteMessage", data={"chat_id": chat, "message_id": searching_id})
+                return self.say(chat, "ملقتش نتيجة تانية.")
+            if len(MUSIC_PENDING) > 500:
+                MUSIC_PENDING.clear()
+            key = key or uuid.uuid4().hex[:10]
+            MUSIC_PENDING[key] = {"query": query, "count": count, "page": page}
+            lines, rows = [], []
+            for entry in selected:
+                vid = entry.get("id")
+                if not vid:
+                    continue
+                title = re.sub(r"\s+", " ", entry.get("title") or "مقطع صوتي").strip()[:90]
+                uploader = re.sub(r"\s+", " ", entry.get("uploader") or entry.get("channel") or "-").strip()[:48]
+                dur = int(entry.get("duration") or 0)
+                duration = f"{dur // 60}:{dur % 60:02d}" if dur else "-"
+                views = entry.get("view_count")
+                views_text = f"{views:,}" if isinstance(views, int) else "-"
+                lines.append(f"{len(lines)+1}. {title}\n   {uploader} • {duration} • {views_text} مشاهدة")
+                rows.append([{"text": f"🎵 {title[:52]}", "callback_data": f"/dl_{vid}"}])
+                PENDING[vid] = (entry.get("webpage_url") or f"https://www.youtube.com/watch?v={vid}", [{"title": title, "uploader": uploader, "duration": duration, "views": views_text, "thumbnail": entry.get("thumbnail")}])
+            if page > 0:
+                rows.append([{"text": "« السابق", "callback_data": f"n|{page-1}|{key}"}])
+            if len(entries) > needed:
+                rows.append([{"text": "التالي »", "callback_data": f"n|{page+1}|{key}"}])
+            if searching_id:
+                self.call("deleteMessage", data={"chat_id": chat, "message_id": searching_id})
+            return self.say(chat, "\n\n".join(lines), {"inline_keyboard": rows})
+        except Exception as e:
+            log.info("music search failed: %s", type(e).__name__)
+            if searching_id:
+                try:
+                    self.call("deleteMessage", data={"chat_id": chat, "message_id": searching_id})
+                except Exception:
+                    pass
+            return self.say(chat, "ملقتش نتيجة. جرّب اسم تاني.")
+
+    def music_card(self, chat, vid):
+        ent = PENDING.get(vid)
+        if not ent:
+            return self.say(chat, "النتيجة انتهت، ابحث عنها تاني.")
+        url, items = ent
+        item = items[0] if items else {}
+        key = uuid.uuid4().hex[:10]
+        PENDING[key] = (url, [])
+        text = f"{item.get('title','مقطع صوتي')}\n{item.get('uploader','-')} • {item.get('duration','-')} • {item.get('views','-')} مشاهدة"
+        markup = {"inline_keyboard": [
+            [{"text": "🎬 فيديو", "callback_data": f"v|0|{key}"}],
+            [{"text": "🎵 ملف صوتي (MP3)", "callback_data": f"a|0|{key}"}],
+            [{"text": "🎙 بصمة صوتية", "callback_data": f"o|0|{key}"}],
+        ]}
+        thumbnail = item.get("thumbnail")
+        if thumbnail:
+            try:
+                res = self.call("sendPhoto", data={"chat_id": chat, "photo": thumbnail, "caption": text, "reply_markup": json.dumps(markup)})
+                if res.get("ok"):
+                    return res
+            except Exception:
+                pass
+        return self.say(chat, text, markup)
+
+    def handle(self, msg):
+        chat = msg["chat"]["id"]
+        text = msg.get("text") or ""
+        uid = (msg.get("from") or {}).get("id")
+        if text.startswith("/id") and is_admin(uid):
+            return self.say(chat, f"رقمك: {uid}")
+        if is_admin(uid) and self.admin_text(chat, uid, text):
+            return
+        if uid and uid not in NOTI and not is_admin(uid):
+            NOTI.add(uid)
+            save_noti()
+            self.notify_admins(msg.get("from"))
+        if self.blocked(chat, uid):
+            return
+        if uid and self.gate(chat, uid):
+            return
+        if text.startswith("/start") or text.startswith("/help"):
+            return self.welcome(chat, uid, msg.get("from"))
+        if uid and uid not in SEEN and not is_admin(uid):
+            SEEN.add(uid)
+            save_seen()
+        m = URL_RE.search(text)
+        if not m:
+            dl_command = re.fullmatch(r"/dl_([A-Za-z0-9_-]+)", text.strip())
+            if dl_command:
+                return self.music_card(chat, dl_command.group(1))
+            if text.strip().startswith("/"):
+                return self.welcome(chat, uid, msg.get("from"))
+            if not text.strip():
+                return self.say(chat, "ارسل اسم أغنية أو رابط.")
+            return self.search_music(chat, text)
+        url = m.group(0)
+        if not allowed(url):
+            return self.say(chat, "للأسف الرابط ده مش مدعوم. ارسل رابط تاني 🙏")
+        if re.search(r"(youtube\.com|youtu\.be)", url, re.I):
+            return self.say(chat, "يوتيوب مش شغال دلوقتي 🙏\nجرب رابط من منصة تانية.")
+        w = self.say(chat, "جاري التنزيل... ⏳")
+        wid = ((w or {}).get("result") or {}).get("message_id")
+
+        def drop():
+            if wid:
+                try:
+                    self.call("deleteMessage", data={"chat_id": chat, "message_id": wid})
+                except Exception:
+                    pass
+        try:
+            title, vopts, asz = probe(url)
+        except Exception:
+            self.say(chat, "مقدرتش أقرا الرابط (خاص أو محذوف أو الموقع غيّر حاجة).")
+            return drop()
+        if len(PENDING) > 500:
+            PENDING.clear()
+        key = uuid.uuid4().hex[:10]
+        PENDING[key] = (url, vopts)
+        save_pending()
+        rows = []
+        for i, o in enumerate(vopts):
+            sz = o["size"]
+            label = o["label"] + (f" - ~{mb(sz)}" if sz else "")
+            rows.append([{"text": label, "callback_data": f"v|{i}|{key}"}])
+        if not vopts:
+            rows.append([{"text": "🎬 فيديو (أفضل جودة تدخل)", "callback_data": f"v|-1|{key}"}])
+        rows.append([{"text": "🎵 صوت MP3 فقط" + (f" - ~{mb(asz)}" if asz else ""), "callback_data": f"a|0|{key}"}])
+        self.say(chat, "اختار الجودة 👇", {"inline_keyboard": rows})
+        drop()
+
+    def handle_cb(self, cb):
+        chat = cb["message"]["chat"]["id"]
+        if (cb.get("data") or "").startswith("adm|"):
+            return self.admin_cb(cb)
+        if self.blocked(chat, (cb.get("from") or {}).get("id")):
+            self.call("answerCallbackQuery", data={"callback_query_id": cb["id"]})
+            return
+        if not (cb.get("data") or "").startswith(("chk|", "start|")):
+            self.call("answerCallbackQuery", data={"callback_query_id": cb["id"]})
+        data = cb.get("data") or ""
+        if data.startswith("/dl_"):
+            vid = data[4:]
+            try:
+                self.kill_msg(chat, cb["message"]["message_id"])
+            except Exception:
+                pass
+            return self.music_card(chat, vid)
+        try:
+            kind, h, key = data.split("|")
+        except ValueError:
+            return
+        uid = (cb.get("from") or {}).get("id")
+        if kind == "start":
+            self.call("answerCallbackQuery", data={"callback_query_id": cb["id"]})
+            if uid and self.gate(chat, uid):
+                return
+            try:
+                self.kill_msg(chat, cb["message"]["message_id"])
+            except Exception:
+                pass
+            return self.welcome(chat, uid, cb.get("from"))
+        if kind == "chk":
+            miss = self.missing_channels(uid) if uid else []
+            if miss:
+                return self.call("answerCallbackQuery", data={"callback_query_id": cb["id"], "show_alert": "true",
+                                                              "text": "يرجى الاشتراك في " + ("القناة" if len(miss) == 1 else "القنوات") + " لبدء الاستخدام"})
+            self.call("answerCallbackQuery", data={"callback_query_id": cb["id"]})
+            try:
+                self.kill_msg(chat, cb["message"]["message_id"])
+            except Exception:
+                pass
+            return self.say(chat, "تقدر تستخدم البوت، اضغط Start",
+                            {"inline_keyboard": [[{"text": "Start", "callback_data": "start|0|x"}]]})
+        if uid and self.gate(chat, uid):
+            return
+        if kind == "n":
+            state = MUSIC_PENDING.get(key)
+            if not state:
+                return self.say(chat, "نتايج البحث انتهت، اكتب الاسم تاني.")
+            try:
+                self.kill_msg(chat, cb["message"]["message_id"])
+            except Exception:
+                pass
+            return self.search_music(chat, state["query"], int(h), key)
+        try:
+            self.kill_msg(chat, cb["message"]["message_id"])
+        except Exception as e:
+            log.warning("kill_msg failed: %s", e)
+        if kind == "m":
+            results = MUSIC_PENDING.get(key) or []
+            idx = int(h)
+            if idx < 0 or idx >= len(results):
+                return self.say(chat, "النتيجة انتهت، ابحث عنها تاني.")
+            url, _title = results[idx]
+            kind, vopts = "a", []
+        else:
+            ent = PENDING.get(key)
+            if not ent:
+                return self.say(chat, "الرابط انتهى، أرسله تاني.")
+            url, vopts = ent
+        opt = vopts[int(h)] if kind == "v" and int(h) >= 0 and int(h) < len(vopts) else None
+        wait = self.say(chat, "جاري التنزيل... ⏳")
+        wait_id = ((wait or {}).get("result") or {}).get("message_id")
+        tmp = tempfile.mkdtemp()
+        try:
+            path = download(url, tmp, kind, opt)
+            with open(path, "rb") as fh:
+                if kind == "a":
+                    res = self.call("sendAudio", data={"chat_id": chat}, files={"audio": fh}, _t=300)
+                elif kind == "o":
+                    res = self.call("sendVoice", data={"chat_id": chat}, files={"voice": fh}, _t=300)
+                else:
+                    res = self.call("sendVideo", data={"chat_id": chat, "supports_streaming": "true"},
+                                    files={"video": fh}, _t=300)
+            if not res.get("ok"):
+                log.warning("send failed: %s", res.get("description"))
+                self.say(chat, "حصلت مشكلة وأنا برفع الملف على تليجرام.")
+        except Exception as e:
+            log.info("fail %s: %s", url, e)
+            self.say(chat, str(e) if isinstance(e, RuntimeError) else "حصلت مشكلة، جرب تاني.")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            if wait_id:
+                try:
+                    self.call("deleteMessage", data={"chat_id": chat, "message_id": wait_id})
+                except Exception:
+                    pass
+
+    def safe(self, fn, arg):
+        try:
+            fn(arg)
+        except Exception as e:
+            log.warning("handler error: %s", e)
+
+    def set_commands(self):
+        base = [{"command": "start", "description": "ابدأ"}]
+        for _ in range(6):
+            try:
+                self.call("setMyCommands", data={"commands": json.dumps(base)})
+                for a in load_admins():
+                    self.call("setMyCommands", data={"commands": json.dumps(base + [{"command": "admin", "description": "لوحة التحكم"}]),
+                                                     "scope": json.dumps({"type": "chat", "chat_id": a})})
+                log.info("commands set")
+                return
+            except Exception as e:
+                log.warning("setMyCommands failed: %s", type(e).__name__)
+                time.sleep(5)
+
+    def run(self):
+        offset = None
+        threading.Thread(target=self.set_commands, daemon=True).start()
+        log.info("bot started")
+        while True:
+            try:
+                r = self.call("getUpdates", data={"timeout": 30, "offset": offset or 0}, _t=45)
+                for u in r.get("result", []):
+                    offset = u["update_id"] + 1
+                    if "message" in u:
+                        threading.Thread(target=self.safe, args=(self.handle, u["message"]), daemon=True).start()
+                    elif "callback_query" in u:
+                        threading.Thread(target=self.safe, args=(self.handle_cb, u["callback_query"]), daemon=True).start()
+            except requests.RequestException:
+                time.sleep(5)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    token = load_token()
+    if not token:
+        sys.exit("حط التوكن في TELEGRAM_BOT_TOKEN أو في ملف .env")
+    Bot(token).run()
+
