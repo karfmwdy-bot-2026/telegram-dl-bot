@@ -159,6 +159,7 @@ def mb(n):
 
 
 try:
+    import curl_cffi  # noqa: F401
     from yt_dlp.networking.impersonate import ImpersonateTarget
     IMP = ImpersonateTarget("chrome")
 except Exception:
@@ -576,7 +577,8 @@ class Bot:
                     pass
         try:
             title, vopts, asz = probe(url)
-        except Exception:
+        except Exception as ex:
+            log.info("probe failed: %s: %s", type(ex).__name__, str(ex)[:200])
             self.say(chat, "مقدرتش أقرا الرابط (خاص أو محذوف أو الموقع غيّر حاجة).")
             return drop()
         if len(PENDING) > 500:
