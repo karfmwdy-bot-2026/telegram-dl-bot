@@ -62,6 +62,22 @@ except Exception:
     SEEN = set()
 
 
+WELCOMED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "welcomed.json")
+try:
+    with open(WELCOMED_FILE) as _f:
+        WELCOMED = set(json.load(_f))
+except Exception:
+    WELCOMED = set()
+
+
+def save_welcomed():
+    try:
+        with open(WELCOMED_FILE, "w") as f:
+            json.dump(sorted(WELCOMED), f)
+    except Exception:
+        pass
+
+
 NOTI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "noti.json")
 try:
     with open(NOTI_FILE) as _f:
@@ -349,6 +365,11 @@ class Bot:
         if uid and uid not in SEEN:
             SEEN.add(uid)
             save_seen()
+        if uid and uid in WELCOMED:
+            return self.say(chat, "ارسل رابط أو اسم للبحث والتنزيل.")
+        if uid:
+            WELCOMED.add(uid)
+            save_welcomed()
         return self.say(chat, text)
 
     def panel(self, chat):
