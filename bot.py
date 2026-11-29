@@ -122,6 +122,7 @@ STATE.setdefault("on", True)
 STATE.setdefault("banned", [])
 STATE.setdefault("notify", True)
 ADMIN_WAIT = {}
+BC_DRAFT = {}
 DL_SEM = threading.Semaphore(2)
 
 
@@ -509,6 +510,7 @@ class Bot:
             [{"text": ("🟢 البوت شغال - اضغط للإيقاف" if on else "🔴 البوت واقف - اضغط للتشغيل"), "callback_data": "adm|toggle|x"}],
             [{"text": "🚫 حظر مستخدم", "callback_data": "adm|ban|x"}, {"text": "✅ فك حظر", "callback_data": "adm|unban|x"}],
             [{"text": "📋 المحظورين", "callback_data": "adm|list|x"}, {"text": "📊 الإحصائيات", "callback_data": "adm|stats|x"}],
+            [{"text": "📢 إرسال إعلان", "callback_data": "adm|bc|x"}],
             [{"text": ("🔔 إشعار المستخدمين الجدد: شغال" if STATE.get("notify", True) else "🔕 إشعار المستخدمين الجدد: مقفول"), "callback_data": "adm|notify|x"}],
         ]
         self.say(chat, "لوحة التحكم ⚙️\nالبوت دلوقتي: " + ("شغال 🟢" if on else "واقف للصيانة 🔴"), {"inline_keyboard": rows})
@@ -527,6 +529,18 @@ class Bot:
         if t.startswith("/admin"):
             ADMIN_WAIT.pop(uid, None)
             self.panel(chat)
+            return True
+        if t.startswith("/cancel") and (uid in ADMIN_WAIT or uid in BC_DRAFT):
+            ADMIN_WAIT.pop(uid, None)
+            BC_DRAFT.pop(uid, None)
+            self.say(chat, "اتلغى ✅")
+            return True
+        if ADMIN_WAIT.get(uid) == "bc" and t and not t.startswith("/"):
+            ADMIN_WAIT.pop(uid, None)
+            BC_DRAFT[uid] = text
+            n = len(self.recipients())
+            self.say(chat, "📢 معاينة الإعلان:\n\n" + text + f"\n\n— هيتبعت لـ {n} مستخدم.",
+                     {"inline_keyboard": [[{"text": "✅ إرسال للجميع", "callback_data": "adm|bcgo|x"}, {"text": "❌ إلغاء", "callback_data": "adm|bcno|x"}]]})
             return True
         m = re.match(r"/(ban|unban)\s+(\d+)", t)
         if m:
@@ -554,6 +568,19 @@ class Bot:
             save_state()
             self.call("editMessageReplyMarkup", data={"chat_id": chat, "message_id": cb["message"]["message_id"], "reply_markup": json.dumps({"inline_keyboard": []})})
             self.panel(chat)
+        elif op == "bc":
+            ADMIN_WAIT[uid] = "bc"
+            self.say(chat, "اكتب نص الإعلان (أو /cancel للإلغاء)")
+        elif op == "bcno":
+            BC_DRAFT.pop(uid, None)
+            self.call("editMessageReplyMarkup", data={"chat_id": chat, "message_id": cb["message"]["message_id"], "reply_markup": json.dumps({"inline_keyboard": []})})
+            self.say(chat, "اتلغى ✅")
+        elif op == "bcgo":
+            txt = BC_DRAFT.pop(uid, None)
+            self.call("editMessageReplyMarkup", data={"chat_id": chat, "message_id": cb["message"]["message_id"], "reply_markup": json.dumps({"inline_keyboard": []})})
+            if not txt:
+                return self.say(chat, "مفيش إعلان جاهز، ابدأ من جديد.")
+            threading.Thread(target=self.broadcast, args=(chat, txt), daemon=True).start()
         elif op in ("ban", "unban"):
             ADMIN_WAIT[uid] = op
             self.say(chat, "ارسل رقم المستخدم (الآيدي) " + ("اللي عايز تحظره" if op == "ban" else "اللي عايز تفك حظره"))
@@ -562,6 +589,38 @@ class Bot:
             self.say(chat, "المحظورين:\n" + "\n".join(str(x) for x in b) if b else "مفيش حد محظور 👌")
         elif op == "stats":
             self.say(chat, f"📊 عدد المستخدمين: {len(SEEN)}\nالمحظورين: {len(STATE['banned'])}\nالبوت: " + ("شغال 🟢" if STATE["on"] else "واقف 🔴"))
+
+    def recipients(self):
+        return sorted((set(SEEN) | set(WELCOMED)) - set(STATE.get("banned", [])))
+
+    def broadcast(self, admin_chat, text):
+        ids = self.recipients()
+        self.say(admin_chat, f"جاري إرسال الإعلان لـ {len(ids)} مستخدم... ⏳")
+        ok = blocked_n = failed = 0
+        for uid in ids:
+            for attempt in range(4):
+                try:
+                    r = self.call("sendMessage", data={"chat_id": uid, "text": text})
+                except Exception as ex:
+                    log.info("broadcast error %s: %s", uid, type(ex).__name__)
+                    failed += 1
+                    break
+                if r.get("ok"):
+                    ok += 1
+                    break
+                code = r.get("error_code")
+                if code == 429:
+                    time.sleep(int((r.get("parameters") or {}).get("retry_after", 5)) + 1)
+                    continue
+                if code in (403, 400):
+                    blocked_n += 1
+                else:
+                    failed += 1
+                    log.info("broadcast fail %s: %s", uid, str(r.get("description"))[:100])
+                break
+            time.sleep(0.05)
+        log.info("broadcast done ok=%s blocked=%s failed=%s", ok, blocked_n, failed)
+        self.say(admin_chat, f"✅ خلص الإعلان\nوصل: {ok}\nحاظرين البوت/محذوفين: {blocked_n}\nفشل: {failed}")
 
     def blocked(self, chat, uid):
         """True لو المستخدم محظور أو البوت واقف (الأدمن مستثنى)."""
@@ -726,6 +785,8 @@ class Bot:
         chat = msg["chat"]["id"]
         text = msg.get("text") or ""
         uid = (msg.get("from") or {}).get("id")
+        if text.strip().split("@")[0] == "/myid":
+            return self.say(chat, f"رقمك: {uid}")
         if text.startswith("/id") and is_admin(uid):
             return self.say(chat, f"رقمك: {uid}")
         if is_admin(uid) and self.admin_text(chat, uid, text):
