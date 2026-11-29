@@ -55,6 +55,7 @@ try:
         PENDING = json.load(_f)
 except Exception:
     PENDING = {}  # key -> (url, options) (callback_data محدود بـ 64 حرف)
+TITLES = {}
 MUSIC_PENDING = {}  # key -> short YouTube result list
 
 
@@ -287,7 +288,7 @@ def probe(url):
 
 def sc_fallback(url, outdir, opts, hint=None):
     """لو يوتيوب رفض: بنجيب العنوان من oembed وندوّر عليه في ساوند كلاود وننزّل الصوت."""
-    title = (hint or "").strip()
+    title = (hint or TITLES.get(url) or "").strip()
     if not title:
         for u in ("https://www.youtube.com/oembed", "https://noembed.com/embed"):
             try:
@@ -301,14 +302,24 @@ def sc_fallback(url, outdir, opts, hint=None):
     if not title:
         log.info("sc fallback: no title for %s", url)
         return False
-    try:
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 30}) as ydl:
-            info = ydl.extract_info("scsearch3:" + (clean_query(title) or title)[:100], download=False)
-        cands = [e.get("url") or e.get("webpage_url") for e in (info.get("entries") or []) if e]
-        log.info("sc fallback candidates for %r: %s", title[:50], cands)
-    except Exception as ex:
-        log.info("sc fallback search failed: %s: %s", type(ex).__name__, str(ex)[:150])
-        return False
+    full = clean_query(title) or title
+    words = full.split()
+    latin = " ".join(w for w in words if re.fullmatch(r"[A-Za-z0-9]+", w))
+    variants = []
+    for v in (full[:100], " ".join(words[:5]), latin, " ".join(words[:3])):
+        if v and v not in variants:
+            variants.append(v)
+    cands = []
+    for v in variants:
+        try:
+            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 30}) as ydl:
+                info = ydl.extract_info("scsearch3:" + v, download=False)
+            cands = [e.get("url") or e.get("webpage_url") for e in (info.get("entries") or []) if e]
+            log.info("sc search %r -> %s", v[:50], cands)
+        except Exception as ex:
+            log.info("sc search %r failed: %s: %s", v[:50], type(ex).__name__, str(ex)[:150])
+        if cands:
+            break
     for c in cands:
         if not c:
             continue
@@ -624,6 +635,7 @@ class Bot:
         PENDING[key] = (url, [])
         save_pending()
         text = item.get("title") or "مقطع صوتي"
+        TITLES[url] = text
         markup = {"inline_keyboard": [
             [{"text": "🎬 فيديو", "callback_data": f"v|0|{key}"}],
             [{"text": "🎵 ملف صوتي (MP3)", "callback_data": f"a|0|{key}"}],
