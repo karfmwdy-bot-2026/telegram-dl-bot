@@ -590,6 +590,21 @@ class Bot:
         elif op == "stats":
             self.say(chat, f"📊 عدد المستخدمين: {len(SEEN)}\nالمحظورين: {len(STATE['banned'])}\nالبوت: " + ("شغال 🟢" if STATE["on"] else "واقف 🔴"))
 
+    def handle_inline(self, iq):
+        link = f"https://t.me/{BOTUN['v']}"
+        q = (iq.get("query") or "").strip()
+        res = []
+        if q:
+            res.append({"type": "article", "id": "q1", "title": f"📤 {q[:60]}",
+                        "description": "شارك مع رابط البوت",
+                        "input_message_content": {"message_text": f"🎬 {q}\n\n⬇️ حمّله من البوت:\n{link}"}})
+        res.append({"type": "article", "id": "b1", "title": "📤 شارك البوت",
+                    "description": "تحميل فيديوهات وأغاني من يوتيوب وتيك توك وإنستجرام وغيرهم",
+                    "input_message_content": {"message_text": f"⬇️ بوت تحميل فيديوهات وأغاني من كل المواقع:\n{link}"}})
+        r = self.call("answerInlineQuery", data={"inline_query_id": iq["id"], "results": json.dumps(res), "cache_time": "60", "is_personal": "false"})
+        if not r.get("ok"):
+            log.info("answerInlineQuery failed: %s", str(r.get("description"))[:150])
+
     def recipients(self):
         return sorted((set(SEEN) | set(WELCOMED)) - set(STATE.get("banned", [])))
 
@@ -943,7 +958,7 @@ class Bot:
             dur_txt = f"{int(dur) // 60:02d}:{int(dur) % 60:02d}" if dur else "-"
             size_mb = os.path.getsize(path) / 1048576
             cap = f"@{BOTUN['v']} - {dur_txt}, {size_mb:.1f}MB"
-            share = {"text": "🔀 شارك", "url": "https://t.me/share/url?url=" + requests.utils.quote(f"https://t.me/{BOTUN['v']}", safe="")}
+            share = {"text": "🔀 شارك", "switch_inline_query": (title or "")[:60]}
             rows = [[share]]
             if kind not in ("a", "o"):
                 ck = uuid.uuid4().hex[:10]
@@ -1020,11 +1035,13 @@ class Bot:
         log.info("bot started as @%s", BOTUN["v"])
         while True:
             try:
-                r = self.call("getUpdates", data={"timeout": 30, "offset": offset or 0}, _t=45)
+                r = self.call("getUpdates", data={"timeout": 30, "offset": offset or 0, "allowed_updates": json.dumps(["message", "callback_query", "inline_query"])}, _t=45)
                 for u in r.get("result", []):
                     offset = u["update_id"] + 1
                     if "message" in u:
                         threading.Thread(target=self.safe, args=(self.handle, u["message"]), daemon=True).start()
+                    elif "inline_query" in u:
+                        threading.Thread(target=self.safe, args=(self.handle_inline, u["inline_query"]), daemon=True).start()
                     elif "callback_query" in u:
                         threading.Thread(target=self.safe, args=(self.handle_cb, u["callback_query"]), daemon=True).start()
             except requests.RequestException:
