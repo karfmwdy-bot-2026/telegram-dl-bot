@@ -56,6 +56,7 @@ try:
 except Exception:
     PENDING = {}  # key -> (url, options) (callback_data محدود بـ 64 حرف)
 TITLES = {}
+PROBE_DUR = {}
 UPL = {}
 THUMBS = {}
 META = {}
@@ -230,6 +231,7 @@ def probe(url):
                            "socket_timeout": 30, "impersonate": IMP}) as ydl:
         info = ydl.extract_info(url, download=False)
     dur = info.get("duration") or 0
+    PROBE_DUR[url] = dur
     fmts = info.get("formats") or []
 
     def size(f):
@@ -338,6 +340,53 @@ def sc_fallback(url, outdir, opts, hint=None):
     return False
 
 
+class TooBig(RuntimeError):
+    pass
+
+
+def media_dur(path):
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                           capture_output=True, text=True, timeout=60)
+        return float(r.stdout.strip())
+    except Exception:
+        return None
+
+
+def shrink_audio(path, outdir):
+    """ملف صوتي أكبر من حد تليجرام: نقلل البيتريت، ولو لسه كبير نقسّمه أجزاء."""
+    dur = media_dur(path)
+    if not dur or not shutil.which("ffmpeg"):
+        raise RuntimeError("الملف الصوتي كبير على تليجرام.")
+    kbps = int(LIMIT * 8 / dur / 1000 * 0.92)
+    if kbps >= 64:
+        kbps = min(kbps, 128)
+        out = os.path.join(outdir, "small.mp3")
+        r = subprocess.run(["ffmpeg", "-y", "-i", path, "-vn", "-c:a", "libmp3lame", "-b:a", f"{kbps}k", out],
+                           capture_output=True, timeout=1800)
+        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) <= LIMIT:
+            log.info("audio shrunk to %sk (%.1fMB)", kbps, os.path.getsize(out) / 1048576)
+            os.remove(path)
+            return out
+    mono = os.path.join(outdir, "mono.mp3")
+    r = subprocess.run(["ffmpeg", "-y", "-i", path, "-vn", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "48k", mono],
+                       capture_output=True, timeout=1800)
+    if r.returncode != 0 or not os.path.exists(mono):
+        raise RuntimeError("مقدرتش أصغّر الملف الصوتي.")
+    os.remove(path)
+    if os.path.getsize(mono) <= LIMIT:
+        return mono
+    pat = os.path.join(outdir, "part_%02d.mp3")
+    r = subprocess.run(["ffmpeg", "-y", "-i", mono, "-f", "segment", "-segment_time", "7200", "-c", "copy", pat],
+                       capture_output=True, timeout=1800)
+    parts = sorted(os.path.join(outdir, f) for f in os.listdir(outdir) if f.startswith("part_"))
+    if r.returncode != 0 or not parts:
+        raise RuntimeError("مقدرتش أقسّم الملف الصوتي.")
+    os.remove(mono)
+    log.info("audio split into %s parts", len(parts))
+    return parts
+
+
 def download(url, outdir, kind, opt=None, hint=None):
     with DL_SEM:
         return _download(url, outdir, kind, opt, hint)
@@ -346,7 +395,7 @@ def download(url, outdir, kind, opt=None, hint=None):
 def _download(url, outdir, kind, opt=None, hint=None):
     """kind = 'v' فيديو بارتفاع h، أو 'a' صوت. بيرجّع مسار الملف."""
     opts = {"outtmpl": os.path.join(outdir, "%(id)s.%(ext)s"), "noplaylist": True, "quiet": True,
-            "no_warnings": True, "max_filesize": LIMIT * 4, "socket_timeout": 30, "retries": 3, "impersonate": IMP, "concurrent_fragment_downloads": 4}
+            "no_warnings": True, "max_filesize": LIMIT * (12 if kind in ("a", "o") else 4), "socket_timeout": 30, "retries": 3, "impersonate": IMP, "concurrent_fragment_downloads": 4}
     if kind in ("a", "o"):
         if kind == "a" and shutil.which("ffmpeg"):
             opts["format"] = "bestaudio/best"
@@ -395,6 +444,8 @@ def _download(url, outdir, kind, opt=None, hint=None):
     if not files:
         raise RuntimeError("مقدرتش أحمّل الملف.")
     path = max(files, key=os.path.getsize)
+    if kind == "a" and os.path.getsize(path) > LIMIT:
+        return shrink_audio(path, outdir)
     if kind == "o":
         if not shutil.which("ffmpeg"):
             raise RuntimeError("تحويل البصمة الصوتية مش متاح دلوقتي.")
@@ -416,8 +467,24 @@ def _download(url, outdir, kind, opt=None, hint=None):
             raise RuntimeError("مقدرتش أحول الفيديو للجودة دي، جرب جودة تانية.")
         os.remove(path)
         path = out
+    if os.path.getsize(path) > LIMIT and kind == "v":
+        dur = media_dur(path)
+        if dur and dur <= 2400 and shutil.which("ffmpeg"):
+            vb = int(LIMIT * 8 / dur * 0.88) - 64000
+            if vb >= 150000:
+                out = os.path.join(outdir, "auto_small.mp4")
+                vf = "scale='if(gt(iw,ih),-2,360)':'if(gt(iw,ih),360,-2)'"
+                r = subprocess.run(["ffmpeg", "-y", "-i", path, "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast",
+                                    "-b:v", str(min(vb, 1200000)), "-maxrate", str(min(vb, 1200000)), "-bufsize", str(min(vb, 1200000) * 2),
+                                    "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", out],
+                                   capture_output=True, timeout=1800)
+                if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) <= LIMIT:
+                    log.info("video auto-shrunk to %.1fMB", os.path.getsize(out) / 1048576)
+                    os.remove(path)
+                    return out
+        raise TooBig("video too big")
     if os.path.getsize(path) > LIMIT:
-        raise RuntimeError("الفيديو كبير شوية، جرب جودة أقل 🙏")
+        raise RuntimeError("الملف كبير على تليجرام.")
     return path
 
 
@@ -861,7 +928,13 @@ class Bot:
             rows.append([{"text": label, "callback_data": f"v|{i}|{key}"}])
         if not vopts:
             rows.append([{"text": "🎬 فيديو (أفضل جودة تدخل)", "callback_data": f"v|-1|{key}"}])
-        rows.append([{"text": "🎵 صوت MP3 فقط" + (f" - ~{mb(asz)}" if asz else ""), "callback_data": f"a|0|{key}"}])
+        arow = [{"text": "🎧 صوت MP3 فقط" + (f" - ~{mb(asz)}" if asz else ""), "callback_data": f"a|0|{key}"}]
+        big = (PROBE_DUR.get(url) or 0) > 1500 or any((o.get("size") or 0) > LIMIT for o in vopts)
+        if big:
+            arow = [{"text": "🎧 صوت MP3 (الأنسب للملفات الطويلة) 👈", "callback_data": f"a|0|{key}"}]
+            rows.insert(0, arow)
+        else:
+            rows.append(arow)
         self.say(chat, "اختار الجودة 👇", {"inline_keyboard": rows})
         drop()
 
@@ -944,51 +1017,60 @@ class Bot:
         wait_id = ((wait or {}).get("result") or {}).get("message_id")
         tmp = tempfile.mkdtemp()
         try:
-            path = download(url, tmp, kind, opt, locals().get("hint"))
-            meta = META.pop(tmp, {})
-            title = TITLES.get(url) or meta.get("title") or ""
-            performer = UPL.get(url) or meta.get("uploader") or ""
-            dur = meta.get("duration")
             try:
-                r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
-                                   capture_output=True, text=True, timeout=30)
-                dur = float(r.stdout.strip())
-            except Exception:
-                pass
-            dur_txt = f"{int(dur) // 60:02d}:{int(dur) % 60:02d}" if dur else "-"
-            size_mb = os.path.getsize(path) / 1048576
-            cap = f"@{BOTUN['v']} - {dur_txt}, {size_mb:.1f}MB"
-            share = {"text": "🔀 شارك", "switch_inline_query": (title or "")[:60]}
-            rows = [[share]]
-            if kind not in ("a", "o"):
-                ck = uuid.uuid4().hex[:10]
-                PENDING[ck] = (url, [])
-                save_pending()
-                rows.insert(0, [{"text": "🎧 تحويل لصوت", "callback_data": f"c|0|{ck}"}])
-            data = {"chat_id": chat, "caption": cap, "reply_markup": json.dumps({"inline_keyboard": rows})}
-            with open(path, "rb") as fh:
-                if kind == "a":
-                    files = {"audio": fh}
-                    data["title"] = title[:100]
-                    data["performer"] = performer[:100]
-                    if dur:
-                        data["duration"] = str(int(dur))
-                    tb = self.thumb_bytes(url, meta, tmp)
-                    if tb:
-                        files["thumbnail"] = ("cover.jpg", tb)
-                    res = self.call("sendAudio", data=data, files=files, _t=300)
-                    if not res.get("ok") and tb:
-                        log.info("sendAudio with cover failed: %s", str(res.get("description"))[:150])
-                        fh.seek(0)
-                        res = self.call("sendAudio", data=data, files={"audio": fh}, _t=300)
-                elif kind == "o":
-                    res = self.call("sendVoice", data=data, files={"voice": fh}, _t=300)
-                else:
-                    data["supports_streaming"] = "true"
-                    res = self.call("sendVideo", data=data, files={"video": fh}, _t=300)
-            if not res.get("ok"):
-                log.warning("send failed: %s", res.get("description"))
-                self.say(chat, "حصلت مشكلة وأنا برفع الملف على تليجرام.")
+                path = download(url, tmp, kind, opt, locals().get("hint"))
+            except TooBig:
+                self.say(chat, "الفيديو طويل ومش هيدخل تليجرام، هبعتهولك صوت MP3 بدله 🎧")
+                shutil.rmtree(tmp, ignore_errors=True)
+                tmp = tempfile.mkdtemp()
+                kind = "a"
+                path = download(url, tmp, "a", None, locals().get("hint"))
+            meta = META.pop(tmp, {})
+            paths = path if isinstance(path, list) else [path]
+            for part_i, path in enumerate(paths, 1):
+                title = TITLES.get(url) or meta.get("title") or ""
+                performer = UPL.get(url) or meta.get("uploader") or ""
+                dur = meta.get("duration")
+                try:
+                    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                                       capture_output=True, text=True, timeout=30)
+                    dur = float(r.stdout.strip())
+                except Exception:
+                    pass
+                dur_txt = f"{int(dur) // 60:02d}:{int(dur) % 60:02d}" if dur else "-"
+                size_mb = os.path.getsize(path) / 1048576
+                cap = f"@{BOTUN['v']} - {dur_txt}, {size_mb:.1f}MB" + (f" (جزء {part_i}/{len(paths)})" if len(paths) > 1 else "")
+                share = {"text": "🔀 شارك", "switch_inline_query": (title or "")[:60]}
+                rows = [[share]]
+                if kind not in ("a", "o"):
+                    ck = uuid.uuid4().hex[:10]
+                    PENDING[ck] = (url, [])
+                    save_pending()
+                    rows.insert(0, [{"text": "🎧 تحويل لصوت", "callback_data": f"c|0|{ck}"}])
+                data = {"chat_id": chat, "caption": cap, "reply_markup": json.dumps({"inline_keyboard": rows})}
+                with open(path, "rb") as fh:
+                    if kind == "a":
+                        files = {"audio": fh}
+                        data["title"] = title[:100]
+                        data["performer"] = performer[:100]
+                        if dur:
+                            data["duration"] = str(int(dur))
+                        tb = self.thumb_bytes(url, meta, tmp)
+                        if tb:
+                            files["thumbnail"] = ("cover.jpg", tb)
+                        res = self.call("sendAudio", data=data, files=files, _t=300)
+                        if not res.get("ok") and tb:
+                            log.info("sendAudio with cover failed: %s", str(res.get("description"))[:150])
+                            fh.seek(0)
+                            res = self.call("sendAudio", data=data, files={"audio": fh}, _t=300)
+                    elif kind == "o":
+                        res = self.call("sendVoice", data=data, files={"voice": fh}, _t=300)
+                    else:
+                        data["supports_streaming"] = "true"
+                        res = self.call("sendVideo", data=data, files={"video": fh}, _t=300)
+                if not res.get("ok"):
+                    log.warning("send failed: %s", res.get("description"))
+                    self.say(chat, "حصلت مشكلة وأنا برفع الملف على تليجرام.")
         except Exception as e:
             log.info("fail %s: %s", url, e)
             self.say(chat, str(e) if isinstance(e, RuntimeError) else "حصلت مشكلة، جرب تاني.")
