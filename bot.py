@@ -634,12 +634,30 @@ class Bot:
         key = uuid.uuid4().hex[:10]
         PENDING[key] = (url, [])
         save_pending()
-        text = item.get("title") or "مقطع صوتي"
-        TITLES[url] = text
+        title = item.get("title") or "مقطع"
+        TITLES[url] = title
+        text = f"🎬 {title}"
+        if item.get("uploader"):
+            text += f"\n👤 {item['uploader']}"
+        if item.get("duration") or item.get("views"):
+            text += f"\n🕒 {item.get('duration') or '-'} - 👁 {item.get('views') or '-'}"
         markup = {"inline_keyboard": [
             [{"text": "🎬 فيديو", "callback_data": f"v|0|{key}"}],
-            [{"text": "🎵 ملف صوتي (MP3)", "callback_data": f"a|0|{key}"}],
+            [{"text": "🎧 ملف صوتي", "callback_data": f"a|0|{key}"}, {"text": "🎙 بصمة صوتية", "callback_data": f"o|0|{key}"}],
         ]}
+        srch = self.say(chat, "🔍 جارٍ البحث...")
+        srch_id = ((srch or {}).get("result") or {}).get("message_id")
+        try:
+            return self._card_send(chat, url, text, markup, cands_for=item)
+        finally:
+            if srch_id:
+                try:
+                    self.call("deleteMessage", data={"chat_id": chat, "message_id": srch_id})
+                except Exception:
+                    pass
+
+    def _card_send(self, chat, url, text, markup, cands_for):
+        item = cands_for
         cands = []
         m = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", url or "")
         if m:
@@ -782,10 +800,13 @@ class Bot:
             except Exception:
                 pass
             return self.search_music(chat, state["query"], int(h), key)
-        try:
-            self.kill_msg(chat, cb["message"]["message_id"])
-        except Exception as e:
-            log.warning("kill_msg failed: %s", e)
+        if kind != "c":
+            try:
+                self.kill_msg(chat, cb["message"]["message_id"])
+            except Exception as e:
+                log.warning("kill_msg failed: %s", e)
+        if kind == "c":
+            kind = "a"
         if kind == "m":
             results = MUSIC_PENDING.get(key) or []
             idx = int(h)
@@ -811,7 +832,11 @@ class Bot:
                 elif kind == "o":
                     res = self.call("sendVoice", data={"chat_id": chat}, files={"voice": fh}, _t=300)
                 else:
-                    res = self.call("sendVideo", data={"chat_id": chat, "supports_streaming": "true"},
+                    ck = uuid.uuid4().hex[:10]
+                    PENDING[ck] = (url, [])
+                    save_pending()
+                    cm = {"inline_keyboard": [[{"text": "🎧 تحويل لصوت", "callback_data": f"c|0|{ck}"}]]}
+                    res = self.call("sendVideo", data={"chat_id": chat, "supports_streaming": "true", "reply_markup": json.dumps(cm)},
                                     files={"video": fh}, _t=300)
             if not res.get("ok"):
                 log.warning("send failed: %s", res.get("description"))
