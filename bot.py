@@ -150,6 +150,50 @@ def save_pending():
         pass
 
 
+def clean_query(q):
+    """بينضّف الاستعلام من الإيموجي والعلامات اللي بتلخبط البحث."""
+    q = re.sub(r"[^\w\s\u0600-\u06FF]", " ", q or "")
+    return re.sub(r"\s+", " ", q).strip()
+
+
+def search_entries(query, needed):
+    """بيدوّر على يوتيوب وبعدين ساوند كلاود، وبيعيد المحاولة باستعلام أنضف لو مفيش نتايج."""
+    variants = []
+    for q in (query, clean_query(query)):
+        if q and q not in variants:
+            variants.append(q)
+    words = (clean_query(query) or "").split()
+    if len(words) > 4:
+        variants.append(" ".join(words[:3]))
+    for q in variants:
+        for prefix in ("ytsearch", "scsearch"):
+            for attempt in (0, 1):
+                try:
+                    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True,
+                                           "socket_timeout": 30, "impersonate": IMP}) as ydl:
+                        info = ydl.extract_info(f"{prefix}{needed + 1}:" + q, download=False)
+                    entries = [e for e in (info.get("entries") or []) if e]
+                except Exception as ex:
+                    log.info("search %s %r failed: %s: %s", prefix, q, type(ex).__name__, str(ex)[:160])
+                    break  # لو الاستعلام نفسه فشل، مش هنعيده
+                if entries:
+                    log.info("search ok: %s %r -> %d", prefix, q, len(entries))
+                    return entries
+                log.info("search %s %r: no entries (try %d)", prefix, q, attempt)
+                time.sleep(1.5)
+    return []
+
+
+def short_num(n):
+    if not isinstance(n, int) or n < 0:
+        return "-"
+    if n >= 1000000:
+        return ("%.1fM" % (n / 1000000.0)).replace(".0M", "M")
+    if n >= 1000:
+        return ("%.1fK" % (n / 1000.0)).replace(".0K", "K")
+    return str(n)
+
+
 def fmt_for(h):
     return f"bv*[height<={h}]+ba/b[height<={h}]/b" if h else "b"
 
@@ -451,20 +495,9 @@ class Bot:
         searching_id = ((searching or {}).get("result") or {}).get("message_id")
         try:
             singer_query = len(query.split()) <= 3 and not re.search(r"\b(official|lyrics|كلمات|مهرجان|اغنية|أغنية|song)\b", query, re.I)
-            count = 10 if singer_query else 5
+            count = 5
             needed = (page + 1) * count
-            entries = []
-            for prefix in ("ytsearch", "scsearch"):
-                try:
-                    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True,
-                                           "socket_timeout": 30, "impersonate": IMP}) as ydl:
-                        info = ydl.extract_info(f"{prefix}{needed + 1}:" + query, download=False)
-                    entries = [e for e in (info.get("entries") or []) if e]
-                except Exception as ex:
-                    log.info("search %s failed: %s", prefix, type(ex).__name__)
-                    entries = []
-                if entries:
-                    break
+            entries = search_entries(query, needed)
             if not entries:
                 raise RuntimeError("no results")
             selected = entries[page * count:needed]
@@ -476,7 +509,7 @@ class Bot:
                 MUSIC_PENDING.clear()
             key = key or uuid.uuid4().hex[:10]
             MUSIC_PENDING[key] = {"query": query, "count": count, "page": page}
-            lines, rows = [], []
+            lines, rows = [f'🔍 نتائج البحث عن "{query}"'], []
             for entry in selected:
                 vid = entry.get("id")
                 if not vid:
@@ -486,9 +519,8 @@ class Bot:
                 dur = int(entry.get("duration") or 0)
                 duration = f"{dur // 60}:{dur % 60:02d}" if dur else "-"
                 views = entry.get("view_count")
-                views_text = f"{views:,}" if isinstance(views, int) else "-"
-                lines.append(f"{len(lines)+1}. {title}\n   {uploader} • {duration} • {views_text} مشاهدة")
-                rows.append([{"text": f"🎵 {title[:52]}", "callback_data": f"/dl_{vid}"}])
+                views_text = short_num(views)
+                lines.append(f"🎵 {title}\n👤 {uploader}\n⏱ {duration} - 👁 {views_text}\n🔗 /dl_{vid}")
                 PENDING[vid] = (entry.get("webpage_url") or entry.get("url") or f"https://www.youtube.com/watch?v={vid}", [{"title": title, "uploader": uploader, "duration": duration, "views": views_text, "thumbnail": entry.get("thumbnail")}])
             if page > 0:
                 rows.append([{"text": "« السابق", "callback_data": f"n|{page-1}|{key}"}])
@@ -496,7 +528,7 @@ class Bot:
                 rows.append([{"text": "التالي »", "callback_data": f"n|{page+1}|{key}"}])
             if searching_id:
                 self.call("deleteMessage", data={"chat_id": chat, "message_id": searching_id})
-            return self.say(chat, "\n\n".join(lines), {"inline_keyboard": rows})
+            return self.say(chat, "\n\n".join(lines), {"inline_keyboard": rows} if rows else None)
         except Exception as e:
             log.info("music search failed: %s", type(e).__name__)
             if searching_id:
@@ -738,4 +770,5 @@ if __name__ == "__main__":
     if not token:
         sys.exit("حط التوكن في TELEGRAM_BOT_TOKEN أو في ملف .env")
     Bot(token).run()
+
 
