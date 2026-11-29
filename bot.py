@@ -170,7 +170,8 @@ def search_entries(query, needed):
             for attempt in (0, 1):
                 try:
                     with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True,
-                                           "socket_timeout": 30, "impersonate": IMP}) as ydl:
+                                           "extract_flat": True, "socket_timeout": 30,
+                                           "impersonate": IMP}) as ydl:
                         info = ydl.extract_info(f"{prefix}{needed + 1}:" + q, download=False)
                     entries = [e for e in (info.get("entries") or []) if e]
                 except Exception as ex:
