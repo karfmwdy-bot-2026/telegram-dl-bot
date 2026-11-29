@@ -285,20 +285,27 @@ def probe(url):
     return (info.get("title") or "")[:200], opts, asz
 
 
-def sc_fallback(url, outdir, opts):
+def sc_fallback(url, outdir, opts, hint=None):
     """لو يوتيوب رفض: بنجيب العنوان من oembed وندوّر عليه في ساوند كلاود وننزّل الصوت."""
-    try:
-        r = requests.get("https://www.youtube.com/oembed", params={"url": url, "format": "json"}, timeout=15)
-        title = (r.json().get("title") or "").strip()
-    except Exception as ex:
-        log.info("oembed failed: %s", type(ex).__name__)
-        return False
+    title = (hint or "").strip()
     if not title:
+        for u in ("https://www.youtube.com/oembed", "https://noembed.com/embed"):
+            try:
+                r = requests.get(u, params={"url": url, "format": "json"}, timeout=15)
+                title = (r.json().get("title") or "").strip()
+                log.info("oembed %s -> %r (http %s)", u, title[:50], r.status_code)
+            except Exception as ex:
+                log.info("oembed failed %s: %s", u, type(ex).__name__)
+            if title:
+                break
+    if not title:
+        log.info("sc fallback: no title for %s", url)
         return False
     try:
         with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 30}) as ydl:
-            info = ydl.extract_info("scsearch3:" + clean_query(title)[:100], download=False)
+            info = ydl.extract_info("scsearch3:" + (clean_query(title) or title)[:100], download=False)
         cands = [e.get("url") or e.get("webpage_url") for e in (info.get("entries") or []) if e]
+        log.info("sc fallback candidates for %r: %s", title[:50], cands)
     except Exception as ex:
         log.info("sc fallback search failed: %s: %s", type(ex).__name__, str(ex)[:150])
         return False
@@ -315,12 +322,12 @@ def sc_fallback(url, outdir, opts):
     return False
 
 
-def download(url, outdir, kind, opt=None):
+def download(url, outdir, kind, opt=None, hint=None):
     with DL_SEM:
-        return _download(url, outdir, kind, opt)
+        return _download(url, outdir, kind, opt, hint)
 
 
-def _download(url, outdir, kind, opt=None):
+def _download(url, outdir, kind, opt=None, hint=None):
     """kind = 'v' فيديو بارتفاع h، أو 'a' صوت. بيرجّع مسار الملف."""
     opts = {"outtmpl": os.path.join(outdir, "%(id)s.%(ext)s"), "noplaylist": True, "quiet": True,
             "no_warnings": True, "max_filesize": LIMIT * 4, "socket_timeout": 30, "retries": 3, "impersonate": IMP, "concurrent_fragment_downloads": 4}
@@ -359,7 +366,7 @@ def _download(url, outdir, kind, opt=None):
                 except Exception:
                     pass
     if not done and is_yt and kind in ("a", "o"):
-        done = sc_fallback(url, outdir, opts)
+        done = sc_fallback(url, outdir, opts, hint)
     if not done:
         if is_yt:
             raise RuntimeError("يوتيوب رافض التحميل من السيرفر دلوقتي. جرب مقطع تاني أو منصة تانية 🙏")
@@ -774,6 +781,7 @@ class Bot:
                 return self.say(chat, "النتيجة انتهت، ابحث عنها تاني.")
             url, _title = results[idx]
             kind, vopts = "a", []
+            hint = _title
         else:
             ent = PENDING.get(key)
             if not ent:
@@ -784,7 +792,7 @@ class Bot:
         wait_id = ((wait or {}).get("result") or {}).get("message_id")
         tmp = tempfile.mkdtemp()
         try:
-            path = download(url, tmp, kind, opt)
+            path = download(url, tmp, kind, opt, locals().get("hint"))
             with open(path, "rb") as fh:
                 if kind == "a":
                     res = self.call("sendAudio", data={"chat_id": chat}, files={"audio": fh}, _t=300)
