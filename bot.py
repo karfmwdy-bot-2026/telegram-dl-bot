@@ -11,6 +11,10 @@ ALLOWED = ("youtube.com", "youtu.be", "tiktok.com", "facebook.com", "fb.watch",
            "fb.com", "instagram.com", "twitter.com", "x.com", "snapchat.com",
            "pinterest.com", "pin.it", "soundcloud.com")
 log = logging.getLogger("bot")
+DESC = ("🎵 نزّل أي حاجة في ثواني!\n"
+        "ابعت لينك من يوتيوب أو تيك توك أو إنستجرام، أو اكتب اسم المهرجان أو الأغنية، واختار فيديو أو صوت.\n"
+        "سريع، ببلاش، وسهل 🔥")
+SHORT_DESC = "نزّل فيديو أو صوت من يوتيوب وتيك توك وإنستجرام ببلاش 🔥"
 
 
 def load_token():
@@ -521,12 +525,21 @@ class Bot:
                 duration = f"{dur // 60}:{dur % 60:02d}" if dur else "-"
                 views = entry.get("view_count")
                 views_text = short_num(views)
-                lines.append(f"🎵 {title}\n👤 {uploader}\n⏱ {duration} - 👁 {views_text}\n🔗 /dl_{vid}")
-                PENDING[vid] = (entry.get("webpage_url") or entry.get("url") or f"https://www.youtube.com/watch?v={vid}", [{"title": title, "uploader": uploader, "duration": duration, "views": views_text, "thumbnail": entry.get("thumbnail")}])
+                if len(PENDING) > 1500:
+                    PENDING.clear()
+                sid = uuid.uuid4().hex[:8]
+                lines.append(f"🎵 {title}\n👤 {uploader}\n⏱ {duration} - 👁 {views_text}\n🔗 /dl_{sid}")
+                thumb = entry.get("thumbnail")
+                if not thumb and entry.get("thumbnails"):
+                    thumb = (entry["thumbnails"][-1] or {}).get("url")
+                if not thumb and re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+                    thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                PENDING[sid] = (entry.get("webpage_url") or entry.get("url") or f"https://www.youtube.com/watch?v={vid}", [{"title": title, "uploader": uploader, "duration": duration, "views": views_text, "thumbnail": thumb}])
             if page > 0:
                 rows.append([{"text": "« السابق", "callback_data": f"n|{page-1}|{key}"}])
             if len(entries) > needed:
                 rows.append([{"text": "التالي »", "callback_data": f"n|{page+1}|{key}"}])
+            save_pending()
             if searching_id:
                 self.call("deleteMessage", data={"chat_id": chat, "message_id": searching_id})
             return self.say(chat, "\n\n".join(lines), {"inline_keyboard": rows} if rows else None)
@@ -547,16 +560,16 @@ class Bot:
         item = items[0] if items else {}
         key = uuid.uuid4().hex[:10]
         PENDING[key] = (url, [])
-        text = f"{item.get('title','مقطع صوتي')}\n{item.get('uploader','-')} • {item.get('duration','-')} • {item.get('views','-')} مشاهدة"
+        save_pending()
+        text = item.get("title") or "مقطع صوتي"
         markup = {"inline_keyboard": [
             [{"text": "🎬 فيديو", "callback_data": f"v|0|{key}"}],
             [{"text": "🎵 ملف صوتي (MP3)", "callback_data": f"a|0|{key}"}],
-            [{"text": "🎙 بصمة صوتية", "callback_data": f"o|0|{key}"}],
         ]}
         thumbnail = item.get("thumbnail")
         if thumbnail:
             try:
-                res = self.call("sendPhoto", data={"chat_id": chat, "photo": thumbnail, "caption": text, "reply_markup": json.dumps(markup)})
+                res = self.call("sendPhoto", data={"chat_id": chat, "photo": thumbnail, "caption": text[:1000], "reply_markup": json.dumps(markup)})
                 if res.get("ok"):
                     return res
             except Exception:
@@ -742,6 +755,9 @@ class Bot:
                 for a in load_admins():
                     self.call("setMyCommands", data={"commands": json.dumps(base + [{"command": "admin", "description": "لوحة التحكم"}]),
                                                      "scope": json.dumps({"type": "chat", "chat_id": a})})
+                self.call("setMyDescription", data={"description": DESC})
+                self.call("setMyShortDescription", data={"short_description": SHORT_DESC})
+                log.info("description set")
                 log.info("commands set")
                 return
             except Exception as e:
