@@ -566,14 +566,25 @@ class Bot:
             [{"text": "🎬 فيديو", "callback_data": f"v|0|{key}"}],
             [{"text": "🎵 ملف صوتي (MP3)", "callback_data": f"a|0|{key}"}],
         ]}
-        thumbnail = item.get("thumbnail")
-        if thumbnail:
+        cands = []
+        m = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", url or "")
+        if m:
+            cands.append(f"https://i.ytimg.com/vi/{m.group(1)}/hqdefault.jpg")
+        if item.get("thumbnail"):
+            cands.append(item["thumbnail"])
+        for th in cands:
             try:
-                res = self.call("sendPhoto", data={"chat_id": chat, "photo": thumbnail, "caption": text[:1000], "reply_markup": json.dumps(markup)})
+                img = self.s.get(th, timeout=20)
+                if img.status_code != 200 or len(img.content) < 1000:
+                    log.info("thumb %s -> http %s", th[:80], img.status_code)
+                    continue
+                res = self.call("sendPhoto", data={"chat_id": chat, "caption": text[:1000], "reply_markup": json.dumps(markup)},
+                                files={"photo": ("thumb.jpg", img.content)})
                 if res.get("ok"):
                     return res
-            except Exception:
-                pass
+                log.info("sendPhoto failed: %s", str(res.get("description"))[:150])
+            except Exception as ex:
+                log.info("thumb error %s: %s", type(ex).__name__, str(ex)[:150])
         return self.say(chat, text, markup)
 
     def handle(self, msg):
