@@ -56,6 +56,10 @@ try:
 except Exception:
     PENDING = {}  # key -> (url, options) (callback_data محدود بـ 64 حرف)
 TITLES = {}
+UPL = {}
+THUMBS = {}
+META = {}
+BOTUN = {"v": "bofdkdgfysbot"}
 MUSIC_PENDING = {}  # key -> short YouTube result list
 
 
@@ -363,7 +367,11 @@ def _download(url, outdir, kind, opt=None, hint=None):
                 o["format"] = "b[height<=720]/b"
         try:
             with yt_dlp.YoutubeDL(o) as ydl:
-                ydl.extract_info(url, download=True)
+                _info = ydl.extract_info(url, download=True)
+            try:
+                META[outdir] = {"title": _info.get("title"), "uploader": _info.get("uploader") or _info.get("channel"), "duration": _info.get("duration"), "thumbnail": _info.get("thumbnail")}
+            except Exception:
+                pass
             if client:
                 log.info("download ok with client %s", client)
             done = True
@@ -625,6 +633,39 @@ class Bot:
                     pass
             return self.say(chat, "ملقتش نتيجة. جرّب اسم تاني.")
 
+    def thumb_bytes(self, url, meta, tmp):
+        """غلاف صغير (JPEG ~320px) للملف الصوتي."""
+        cands = []
+        m = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", url or "")
+        if m:
+            cands.append(f"https://i.ytimg.com/vi/{m.group(1)}/hqdefault.jpg")
+        for t in (THUMBS.get(url), meta.get("thumbnail")):
+            if t:
+                cands.append(t)
+        for th in cands:
+            try:
+                img = self.s.get(th, timeout=20)
+                if img.status_code != 200 or len(img.content) < 1000:
+                    continue
+                src = os.path.join(tmp, "_cover_src")
+                out = os.path.join(tmp, "_cover.jpg")
+                with open(src, "wb") as f:
+                    f.write(img.content)
+                if shutil.which("ffmpeg"):
+                    r = subprocess.run(["ffmpeg", "-y", "-i", src, "-vf", "scale=320:-2", "-q:v", "5", out],
+                                       capture_output=True, timeout=30)
+                    if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) < 200000:
+                        data = open(out, "rb").read()
+                        os.remove(src)
+                        os.remove(out)
+                        return data
+                os.remove(src)
+                if len(img.content) < 200000:
+                    return img.content
+            except Exception as ex:
+                log.info("cover error %s", type(ex).__name__)
+        return None
+
     def music_card(self, chat, vid):
         ent = PENDING.get(vid)
         if not ent:
@@ -636,6 +677,8 @@ class Bot:
         save_pending()
         title = item.get("title") or "مقطع"
         TITLES[url] = title
+        UPL[url] = item.get("uploader") or ""
+        THUMBS[url] = item.get("thumbnail") or ""
         text = f"🎬 {title}"
         if item.get("uploader"):
             text += f"\n👤 {item['uploader']}"
@@ -826,18 +869,47 @@ class Bot:
         tmp = tempfile.mkdtemp()
         try:
             path = download(url, tmp, kind, opt, locals().get("hint"))
+            meta = META.pop(tmp, {})
+            title = TITLES.get(url) or meta.get("title") or ""
+            performer = UPL.get(url) or meta.get("uploader") or ""
+            dur = meta.get("duration")
+            try:
+                r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                                   capture_output=True, text=True, timeout=30)
+                dur = float(r.stdout.strip())
+            except Exception:
+                pass
+            dur_txt = f"{int(dur) // 60:02d}:{int(dur) % 60:02d}" if dur else "-"
+            size_mb = os.path.getsize(path) / 1048576
+            cap = f"@{BOTUN['v']} - {dur_txt}, {size_mb:.1f}MB"
+            share = {"text": "🔀 شارك", "url": "https://t.me/share/url?url=" + requests.utils.quote(f"https://t.me/{BOTUN['v']}", safe="")}
+            rows = [[share]]
+            if kind not in ("a", "o"):
+                ck = uuid.uuid4().hex[:10]
+                PENDING[ck] = (url, [])
+                save_pending()
+                rows.insert(0, [{"text": "🎧 تحويل لصوت", "callback_data": f"c|0|{ck}"}])
+            data = {"chat_id": chat, "caption": cap, "reply_markup": json.dumps({"inline_keyboard": rows})}
             with open(path, "rb") as fh:
                 if kind == "a":
-                    res = self.call("sendAudio", data={"chat_id": chat}, files={"audio": fh}, _t=300)
+                    files = {"audio": fh}
+                    data["title"] = title[:100]
+                    data["performer"] = performer[:100]
+                    if dur:
+                        data["duration"] = str(int(dur))
+                    tb = self.thumb_bytes(url, meta, tmp)
+                    if tb:
+                        files["thumbnail"] = ("cover.jpg", tb)
+                    res = self.call("sendAudio", data=data, files=files, _t=300)
+                    if not res.get("ok") and tb:
+                        log.info("sendAudio with cover failed: %s", str(res.get("description"))[:150])
+                        fh.seek(0)
+                        res = self.call("sendAudio", data=data, files={"audio": fh}, _t=300)
                 elif kind == "o":
-                    res = self.call("sendVoice", data={"chat_id": chat}, files={"voice": fh}, _t=300)
+                    res = self.call("sendVoice", data=data, files={"voice": fh}, _t=300)
                 else:
-                    ck = uuid.uuid4().hex[:10]
-                    PENDING[ck] = (url, [])
-                    save_pending()
-                    cm = {"inline_keyboard": [[{"text": "🎧 تحويل لصوت", "callback_data": f"c|0|{ck}"}]]}
-                    res = self.call("sendVideo", data={"chat_id": chat, "supports_streaming": "true", "reply_markup": json.dumps(cm)},
-                                    files={"video": fh}, _t=300)
+                    data["supports_streaming"] = "true"
+                    res = self.call("sendVideo", data=data, files={"video": fh}, _t=300)
             if not res.get("ok"):
                 log.warning("send failed: %s", res.get("description"))
                 self.say(chat, "حصلت مشكلة وأنا برفع الملف على تليجرام.")
@@ -878,7 +950,13 @@ class Bot:
     def run(self):
         offset = None
         threading.Thread(target=self.set_commands, daemon=True).start()
-        log.info("bot started")
+        try:
+            un = (self.call("getMe").get("result") or {}).get("username")
+            if un:
+                BOTUN["v"] = un
+        except Exception as ex:
+            log.info("getMe failed: %s", type(ex).__name__)
+        log.info("bot started as @%s", BOTUN["v"])
         while True:
             try:
                 r = self.call("getUpdates", data={"timeout": 30, "offset": offset or 0}, _t=45)
