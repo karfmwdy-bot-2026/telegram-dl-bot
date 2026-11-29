@@ -285,6 +285,36 @@ def probe(url):
     return (info.get("title") or "")[:200], opts, asz
 
 
+def sc_fallback(url, outdir, opts):
+    """لو يوتيوب رفض: بنجيب العنوان من oembed وندوّر عليه في ساوند كلاود وننزّل الصوت."""
+    try:
+        r = requests.get("https://www.youtube.com/oembed", params={"url": url, "format": "json"}, timeout=15)
+        title = (r.json().get("title") or "").strip()
+    except Exception as ex:
+        log.info("oembed failed: %s", type(ex).__name__)
+        return False
+    if not title:
+        return False
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True, "socket_timeout": 30}) as ydl:
+            info = ydl.extract_info("scsearch3:" + clean_query(title)[:100], download=False)
+        cands = [e.get("url") or e.get("webpage_url") for e in (info.get("entries") or []) if e]
+    except Exception as ex:
+        log.info("sc fallback search failed: %s: %s", type(ex).__name__, str(ex)[:150])
+        return False
+    for c in cands:
+        if not c:
+            continue
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.extract_info(c, download=True)
+            log.info("sc fallback ok for %r", title[:50])
+            return True
+        except Exception as ex:
+            log.info("sc fallback item failed: %s", str(ex)[:150])
+    return False
+
+
 def download(url, outdir, kind, opt=None):
     with DL_SEM:
         return _download(url, outdir, kind, opt)
@@ -303,11 +333,36 @@ def _download(url, outdir, kind, opt=None):
     else:
         opts["format"] = (opt["fid"] if opt["audio"] else f'{opt["fid"]}+bestaudio/{opt["fid"]}') if opt else "b"
         opts["merge_output_format"] = "mp4"
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.extract_info(url, download=True)
-    except Exception as e:
-        log.warning("download failed %s: %s", url, str(e)[:400])
+    is_yt = bool(re.search(r"(youtube\.com|youtu\.be)", url, re.I))
+    attempts = [None] + (["tv", "mweb", "android_vr", "web_safari"] if is_yt else [])
+    done = False
+    last = None
+    for client in attempts:
+        o = dict(opts)
+        if client:
+            o["extractor_args"] = {"youtube": {"player_client": [client]}}
+            if kind not in ("a", "o"):
+                o["format"] = "b[height<=720]/b"
+        try:
+            with yt_dlp.YoutubeDL(o) as ydl:
+                ydl.extract_info(url, download=True)
+            if client:
+                log.info("download ok with client %s", client)
+            done = True
+            break
+        except Exception as e:
+            last = e
+            log.warning("download failed %s (client=%s): %s", url, client, str(e)[:300])
+            for f in os.listdir(outdir):
+                try:
+                    os.remove(os.path.join(outdir, f))
+                except Exception:
+                    pass
+    if not done and is_yt and kind in ("a", "o"):
+        done = sc_fallback(url, outdir, opts)
+    if not done:
+        if is_yt:
+            raise RuntimeError("يوتيوب رافض التحميل من السيرفر دلوقتي. جرب مقطع تاني أو منصة تانية 🙏")
         raise RuntimeError("مقدرتش أحمّل (الرابط خاص أو محذوف أو الموقع غيّر حاجة).")
     files = [os.path.join(outdir, f) for f in os.listdir(outdir)]
     if not files:
