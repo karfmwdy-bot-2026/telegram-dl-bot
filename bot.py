@@ -3,6 +3,7 @@
 import os
 import subprocess, re, sys, time, json, uuid, shutil, tempfile, logging, threading
 import requests
+import urllib.parse
 import yt_dlp
 
 LIMIT = 49 * 1024 * 1024  # حد تليجرام للبوتات 50MB، سيبنا هامش
@@ -225,11 +226,131 @@ except Exception:
 RATE = {144: "90k", 240: "180k", 360: "300k", 480: "450k", 720: "800k"}
 
 
+HTTP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+TIKTOK_DIRECT = {}  # url -> {"play":..., "title":..., "duration":..., "size":..., "cover":...}
+
+SITE_NAMES = (("tiktok.com", "تيك توك"), ("facebook.com", "فيسبوك"), ("fb.watch", "فيسبوك"),
+              ("fb.com", "فيسبوك"), ("instagram.com", "إنستجرام"), ("twitter.com", "إكس"),
+              ("x.com", "إكس"), ("snapchat.com", "سناب شات"), ("pinterest.com", "بينترست"),
+              ("pin.it", "بينترست"), ("soundcloud.com", "ساوند كلاود"), ("youtube.com", "يوتيوب"),
+              ("youtu.be", "يوتيوب"))
+
+
+def site_of(url):
+    """اسم الموقع بالعربي من اللينك، عشان رسالة الخطأ تبقى صريحة."""
+    host = re.sub(r"^https?://([^/]+).*", r"\1", url).lower()
+    for d, name in SITE_NAMES:
+        if host == d or host.endswith("." + d):
+            return name
+    return ""
+
+
+def tiktok_id(url):
+    m = re.search(r"/video/(\d{15,25})", url) or re.search(r"(?<!\d)(\d{19})(?!\d)", url)
+    return m.group(1) if m else None
+
+
+def tikwm_info(url, hint=""):
+    """لما تيك توك يرفض yt-dlp (status 10231): بنجيب لينك مباشر من tikwm، مجاني ومن غير كوكيز."""
+    canon = url
+    vid = tiktok_id(url) or tiktok_id(hint or "")
+    if vid:
+        canon = "https://www.tiktok.com/@_/video/" + vid
+    for base in ("https://www.tikwm.com/api/?url=", "https://tikwm.com/api/?url="):
+        try:
+            r = requests.get(base + urllib.parse.quote(canon, safe=""), timeout=25,
+                             headers={"User-Agent": HTTP_UA, "Accept": "application/json"})
+            j = r.json() or {}
+            d = j.get("data") or {}
+            play = d.get("hdplay") or d.get("play") or d.get("wmplay")
+            if play:
+                log.info("tikwm ok for %s (id %s)", canon[:70], d.get("id"))
+                return {"play": play, "title": (d.get("title") or "")[:200],
+                        "duration": d.get("duration") or 0,
+                        "size": d.get("hd_size") or d.get("size") or 0,
+                        "cover": d.get("origin_cover") or d.get("cover")}
+            log.info("tikwm no play for %s: %s", canon[:70], str(j.get("msg"))[:120])
+        except Exception as ex:
+            log.info("tikwm failed %s: %s", base, str(ex)[:120])
+    return None
+
+
+def err_text(url, ex=None):
+    """رسالة خطأ صريحة حسب الموقع بدل الرسالة العامة."""
+    name = site_of(url)
+    detail = str(ex or "").lower()
+    if "tiktok.com" in url.lower():
+        return "تيك توك رافض التحميل من السيرفر دلوقتي 🙏 جرب لينك تاني أو منصة تانية."
+    if re.search(r"(facebook\.com|fb\.watch|fb\.com)", url, re.I):
+        return "فيسبوك مش بيسلّم المحتوى من غير تسجيل دخول، فمش هينفع نحمل منه 🙏"
+    if "instagram.com" in url.lower():
+        return "إنستجرام محتاج تسجيل دخول، فمش هينفع نحمل منه 🙏"
+    if "soundcloud.com" in url.lower():
+        return "ساوند كلاود مش راضي يديني الملف ده 🙏 جرب لينك تاني."
+    if any(w in detail for w in ("private", "login", "sign in", "log in", "cookies")):
+        return (f"الرابط على {name} خاص أو محتاج تسجيل دخول 🙏" if name else "الرابط خاص أو محتاج تسجيل دخول 🙏")
+    if any(w in detail for w in ("404", "not found", "unavailable", "not available", "removed")):
+        return (f"مقدرتش ألاقي المحتوى على {name} (ممكن يكون محذوف أو اللينك بايظ) 🙏"
+                if name else "مقدرتش ألاقي المحتوى (ممكن يكون محذوف أو اللينك بايظ) 🙏")
+    return (f"{name} مش راضي يديني المحتوى ده دلوقتي 🙏 جرب لينك تاني."
+            if name else "مقدرتش أقرا الرابط 🙏 جرب لينك تاني.")
+
+
+def fetch_direct(direct, outdir, kind):
+    """بينزّل اللينك المباشر اللي رجع من tikwm (mp4 من غير علامة مائية)."""
+    src = os.path.join(outdir, "tt.mp4")
+    limit = LIMIT * (12 if kind in ("a", "o") else 4)
+    got = 0
+    with requests.get(direct["play"], stream=True, timeout=90,
+                      headers={"User-Agent": HTTP_UA, "Referer": "https://www.tiktok.com/"}) as r:
+        r.raise_for_status()
+        with open(src, "wb") as f:
+            for chunk in r.iter_content(262144):
+                if not chunk:
+                    continue
+                got += len(chunk)
+                if got > limit:
+                    raise TooBig("too big")
+                f.write(chunk)
+    if not got or not os.path.exists(src):
+        raise RuntimeError("الملف فاضي.")
+    META[outdir] = {"title": direct.get("title"), "uploader": "", "duration": direct.get("duration"),
+                    "thumbnail": direct.get("cover")}
+    if kind == "a":
+        if not shutil.which("ffmpeg"):
+            raise RuntimeError("تحويل الصوت مش متاح دلوقتي.")
+        out = os.path.join(outdir, "tt.mp3")
+        r = subprocess.run(["ffmpeg", "-y", "-i", src, "-vn", "-c:a", "libmp3lame", "-b:a", "128k", out],
+                           capture_output=True, timeout=900)
+        if r.returncode != 0 or not os.path.exists(out):
+            raise RuntimeError("مقدرتش أطلع الصوت من الفيديو.")
+        os.remove(src)
+        return out
+    return src
+
+
 def probe(url):
     """بيرجّع (العنوان, [خيارات الفيديو], حجم الصوت). كل خيار: dict(q,label,fid,size)."""
-    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True,
-                           "socket_timeout": 30, "impersonate": IMP}) as ydl:
-        info = ydl.extract_info(url, download=False)
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True,
+                               "socket_timeout": 30, "impersonate": IMP}) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as ex:
+        log.info("probe failed: %s: %s", type(ex).__name__, str(ex)[:200])
+        if re.search(r"tiktok\.com", url, re.I):
+            tw = tikwm_info(url, str(ex))
+            if tw:
+                TIKTOK_DIRECT[url] = tw
+                PROBE_DUR[url] = tw.get("duration") or 0
+                title = (tw.get("title") or TITLES.get(url) or "").strip()
+                if title:
+                    TITLES[url] = title
+                return title[:200], [{"q": 1080, "label": "فيديو (من غير علامة مائية)", "fid": "direct",
+                                      "audio": True, "size": tw.get("size") or None, "scale": None,
+                                      "play": tw["play"]}], None
+        raise
     dur = info.get("duration") or 0
     PROBE_DUR[url] = dur
     fmts = info.get("formats") or []
@@ -406,44 +527,58 @@ def _download(url, outdir, kind, opt=None, hint=None):
         opts["format"] = (opt["fid"] if opt["audio"] else f'{opt["fid"]}+bestaudio/{opt["fid"]}') if opt else "b"
         opts["merge_output_format"] = "mp4"
     is_yt = bool(re.search(r"(youtube\.com|youtu\.be)", url, re.I))
-    attempts = [None] + (["tv", "mweb", "android_vr", "web_safari"] if is_yt else [])
-    done = False
-    last = None
-    for client in attempts:
-        o = dict(opts)
-        if client:
-            o["extractor_args"] = {"youtube": {"player_client": [client]}}
-            if kind not in ("a", "o"):
-                o["format"] = "b[height<=720]/b"
+    direct = TIKTOK_DIRECT.get(url)
+    if not direct and opt and opt.get("play"):
+        direct = {"play": opt["play"], "title": TITLES.get(url), "duration": PROBE_DUR.get(url), "cover": None}
+    path = None
+    if direct:
         try:
-            with yt_dlp.YoutubeDL(o) as ydl:
-                _info = ydl.extract_info(url, download=True)
-            try:
-                META[outdir] = {"title": _info.get("title"), "uploader": _info.get("uploader") or _info.get("channel"), "duration": _info.get("duration"), "thumbnail": _info.get("thumbnail")}
-            except Exception:
-                pass
+            path = fetch_direct(direct, outdir, kind)
+            log.info("tikwm download ok %.1fMB", os.path.getsize(path) / 1048576)
+        except TooBig:
+            raise
+        except Exception as ex:
+            log.warning("tikwm download failed %s: %s", url, str(ex)[:200])
+            path = None
+    if path is None:
+        attempts = [None] + (["tv", "mweb", "android_vr", "web_safari"] if is_yt else [])
+        done = False
+        last = None
+        for client in attempts:
+            o = dict(opts)
             if client:
-                log.info("download ok with client %s", client)
-            done = True
-            break
-        except Exception as e:
-            last = e
-            log.warning("download failed %s (client=%s): %s", url, client, str(e)[:300])
-            for f in os.listdir(outdir):
+                o["extractor_args"] = {"youtube": {"player_client": [client]}}
+                if kind not in ("a", "o"):
+                    o["format"] = "b[height<=720]/b"
+            try:
+                with yt_dlp.YoutubeDL(o) as ydl:
+                    _info = ydl.extract_info(url, download=True)
                 try:
-                    os.remove(os.path.join(outdir, f))
+                    META[outdir] = {"title": _info.get("title"), "uploader": _info.get("uploader") or _info.get("channel"), "duration": _info.get("duration"), "thumbnail": _info.get("thumbnail")}
                 except Exception:
                     pass
-    if not done and is_yt and kind in ("a", "o"):
-        done = sc_fallback(url, outdir, opts, hint)
-    if not done:
-        if is_yt:
-            raise RuntimeError("يوتيوب رافض التحميل من السيرفر دلوقتي. جرب مقطع تاني أو منصة تانية 🙏")
-        raise RuntimeError("مقدرتش أحمّل (الرابط خاص أو محذوف أو الموقع غيّر حاجة).")
-    files = [os.path.join(outdir, f) for f in os.listdir(outdir)]
-    if not files:
-        raise RuntimeError("مقدرتش أحمّل الملف.")
-    path = max(files, key=os.path.getsize)
+                if client:
+                    log.info("download ok with client %s", client)
+                done = True
+                break
+            except Exception as e:
+                last = e
+                log.warning("download failed %s (client=%s): %s", url, client, str(e)[:300])
+                for f in os.listdir(outdir):
+                    try:
+                        os.remove(os.path.join(outdir, f))
+                    except Exception:
+                        pass
+        if not done and is_yt and kind in ("a", "o"):
+            done = sc_fallback(url, outdir, opts, hint)
+        if not done:
+            if is_yt:
+                raise RuntimeError("يوتيوب رافض التحميل من السيرفر دلوقتي. جرب مقطع تاني أو منصة تانية 🙏")
+            raise RuntimeError(err_text(url, last))
+        files = [os.path.join(outdir, f) for f in os.listdir(outdir)]
+        if not files:
+            raise RuntimeError("مقدرتش أحمّل الملف.")
+        path = max(files, key=os.path.getsize)
     if kind == "a" and os.path.getsize(path) > LIMIT:
         return shrink_audio(path, outdir)
     if kind == "o":
@@ -914,7 +1049,7 @@ class Bot:
             title, vopts, asz = probe(url)
         except Exception as ex:
             log.info("probe failed: %s: %s", type(ex).__name__, str(ex)[:200])
-            self.say(chat, "مقدرتش أقرا الرابط (خاص أو محذوف أو الموقع غيّر حاجة).")
+            self.say(chat, err_text(url, ex))
             return drop()
         if len(PENDING) > 500:
             PENDING.clear()
