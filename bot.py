@@ -281,6 +281,8 @@ def err_text(url, ex=None):
     """رسالة خطأ صريحة حسب الموقع بدل الرسالة العامة."""
     name = site_of(url)
     detail = str(ex or "").lower()
+    if "no video" in detail:
+        return "البوست ده مفيهوش فيديو 🙏 ابعت لينك فيديو أو ريل."
     if "tiktok.com" in url.lower():
         return "تيك توك رافض التحميل من السيرفر دلوقتي 🙏 جرب لينك تاني أو منصة تانية."
     if re.search(r"(facebook\.com|fb\.watch|fb\.com)", url, re.I):
